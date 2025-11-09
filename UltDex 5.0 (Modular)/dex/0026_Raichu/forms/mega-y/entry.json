@@ -1,0 +1,28 @@
+{
+  "FormName": "Mega Raichu Y",
+  "Tags": [
+    "Mega"
+  ],
+  "Typing": [
+    "Electric"
+  ],
+  "Abilities": [
+    "Lightning Rod"
+  ],
+  "BaseStats": {
+    "HP": 60,
+    "Atk": 80,
+    "Def": 55,
+    "SpA": 160,
+    "SpD": 95,
+    "Spe": 120
+  },
+  "Canon": true,
+  "Notes": "Unreleased alternate Mega form that amplifies Raichu’s special attack with a radiant, elegant design.",
+  "Icon": "assets/000.png",
+  "Sprite": "dex/0026_Raichu/forms/3#mega-y/images/sprite/raichu-mega-Y.png",
+  "DexID": "0026",
+  "Species": "Raichu",
+  "Region": "Unknown Regions",
+  "SortIndex": 3
+}

@@ -1,0 +1,1390 @@
+# dexviewer3_fast.py (modular I/O edition)
+# Drop-in for UltDex 4.0 — GUI unchanged; ONLY data reading/writing changed to modular folders.
+#
+# - Loads species from ./dex/<DexID_Species or NameOnly>/entry.json
+# - Loads forms recursively from ./dex/.../forms/<n#formname>/entry.json
+# - Saves back to each entry.json (creates folders for new species/forms)
+# - Icons/sprites/type chips behavior, filters, and all UI remain identical to the original
+#
+# Notes: We retain the original class & method names so your buttons/signals still work:
+#   add_species, add_form, delete_entry, save_changes
+
+import json, os, sys, re, uuid, shutil
+from copy import deepcopy
+from typing import List, Optional, Tuple
+
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QSplitter, QVBoxLayout, QHBoxLayout, QTreeWidget, QTreeWidgetItem,
+    QPushButton, QLineEdit, QMessageBox, QLabel, QComboBox, QTextEdit, QFormLayout, QFrame,
+    QFileDialog, QCheckBox, QSpinBox
+)
+from PySide6.QtCore import Qt, QSize
+from PySide6.QtGui import QColor, QPixmap, QFont, QPainter
+
+# -------------------- paths --------------------
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEX_DIR = os.path.join(ROOT_DIR, "dex")  # NEW: modular data root
+ASSETS_DIR = ROOT_DIR                    # unchanged (icons/types resolution uses these)
+ASSETS_SPRITES = os.path.join(ROOT_DIR, "assets", "sprites")
+ASSETS_ICONS = os.path.join(ROOT_DIR, "assets", "icons")
+ASSETS_TYPES = os.path.join(ROOT_DIR, "assets", "types")
+
+REGIONS = [
+    "Kanto", "Johto", "Hoenn", "Sinnoh", "Unova",
+    "Kalos", "Alola", "Galar", "Hisui", "Paldea", "Kitakami",
+    "Unknown Regions"
+]
+
+TAG_CHOICES = ["Mega", "GMax", "Regional Form", "Event", "Unique Indivudual"]
+
+def ensure_dirs():
+    os.makedirs(ASSETS_SPRITES, exist_ok=True)
+    os.makedirs(ASSETS_ICONS, exist_ok=True)
+    os.makedirs(ASSETS_TYPES, exist_ok=True)
+    os.makedirs(DEX_DIR, exist_ok=True)  # ensure modular root exists
+
+def sanitize_filename(name: str) -> str:
+    base = (name or "").strip().lower()
+    base = base.replace("♀", "f").replace("♂", "m")
+    base = base.replace("’", "").replace("'", "")
+    base = re.sub(r"[^\w\-\s\.]", "", base, flags=re.UNICODE)
+    base = re.sub(r"\s+", "_", base)
+    return base
+
+def _resolve_icon_for_folder(folder: str) -> str:
+    """Prefer local sprites/icon.png then sprites/sprite.png, fall back to assets/icons/000.png if present."""
+    cand1 = os.path.join(folder, "sprites", "icon.png")
+    cand2 = os.path.join(folder, "sprites", "sprite.png")
+    if os.path.isfile(cand1): return cand1
+    if os.path.isfile(cand2): return cand2
+    fallback = os.path.join(ASSETS_ICONS, "000.png")
+    return fallback if os.path.isfile(fallback) else cand1  # may be missing; UI handles null pixmap
+
+
+# 🆕 Add this helper directly below
+ALLOWED_IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+def _find_local_sprite(entry: dict) -> str | None:
+    """Return a local sprite path from ./images/sprite/, preferring '-female' when appropriate."""
+    entry_path = entry.get("__path", "")
+    if not entry_path or not os.path.isfile(entry_path):
+        return None
+
+    sprite_dir = os.path.join(os.path.dirname(entry_path), "images", "sprite")
+    if not os.path.isdir(sprite_dir):
+        return None
+
+    files = [f for f in os.listdir(sprite_dir) if f.lower().endswith(ALLOWED_IMG_EXTS)]
+    if not files:
+        return None
+
+    form_name = (entry.get("FormName", "") or "").lower()
+    wants_female = (
+        "female" in form_name
+        or (entry.get("Gender", "") or "").lower() == "female"
+        or ("Female" in (entry.get("Tags") or []))
+    )
+
+    female_candidates = [os.path.join(sprite_dir, f) for f in files if "-female" in f.lower()]
+    base_candidates   = [os.path.join(sprite_dir, f) for f in files if "-female" not in f.lower()]
+
+    if wants_female and female_candidates:
+        return female_candidates[0]
+    if base_candidates:
+        return base_candidates[0]
+    return female_candidates[0] if female_candidates else None
+
+def _find_local_icon(entry: dict) -> str | None:
+    """Return a local icon path from ./images/icon/, preferring '-female' when appropriate."""
+    entry_path = entry.get("__path", "")
+    if not entry_path or not os.path.isfile(entry_path):
+        return None
+
+    icon_dir = os.path.join(os.path.dirname(entry_path), "images", "icon")
+    if not os.path.isdir(icon_dir):
+        return None
+
+    files = [f for f in os.listdir(icon_dir) if f.lower().endswith(ALLOWED_IMG_EXTS)]
+    if not files:
+        return None
+
+    form_name = (entry.get("FormName", "") or "").lower()
+    wants_female = (
+        "female" in form_name
+        or (entry.get("Gender", "") or "").lower() == "female"
+        or ("Female" in (entry.get("Tags") or []))
+    )
+
+    female_candidates = [os.path.join(icon_dir, f) for f in files if "-female" in f.lower()]
+    base_candidates   = [os.path.join(icon_dir, f) for f in files if "-female" not in f.lower()]
+
+    if wants_female and female_candidates:
+        return female_candidates[0]
+    if base_candidates:
+        return base_candidates[0]
+    return female_candidates[0] if female_candidates else None
+
+
+
+
+
+
+
+def natural_form_key(path: str) -> int:
+    m = re.match(r"^(\d+)[#_]", os.path.basename(path))
+    return int(m.group(1)) if m else 999999
+
+class IconLabel(QLabel):
+    """A QLabel that centers a pixmap and allows drawing outside its widget bounds."""
+    def paintEvent(self, event):
+        if not self.pixmap():
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        pix = self.pixmap()
+        x = (self.width() - pix.width()) // 2
+        y = (self.height() - pix.height()) // 2
+        painter.drawPixmap(x, y, pix)
+        painter.end()
+
+# -------------------- Modular I/O helpers --------------------
+def _read_json(path: str) -> dict:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        print(f"[ERROR] JSON parse failed for {path}: {e}")
+        return {}
+
+def _write_json(path: str, data: dict) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception as e:
+        print(f"[ERROR] JSON write failed for {path}: {e}")
+        return False
+
+def _list_dirs(path: str) -> List[str]:
+    try:
+        return [os.path.join(path, d) for d in os.listdir(path)
+                if os.path.isdir(os.path.join(path, d))]
+    except Exception as e:
+        print(f"[ERROR] Cannot list {path}: {e}")
+        return []
+    
+def _read_texts_from_dir(folder: str) -> list[str]:
+    """Return list of text contents (or filenames) from a given directory."""
+    if not os.path.isdir(folder):
+        return []
+    out = []
+    for fn in sorted(os.listdir(folder)):
+        path = os.path.join(folder, fn)
+        if not os.path.isfile(path):
+            continue
+        if fn.lower().endswith((".txt", ".json")):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    text = f.read().strip()
+                if text:
+                    out.append(f"{fn}:\n{text}")
+            except Exception as e:
+                out.append(f"{fn}: [Error reading file: {e}]")
+    return out
+
+def _resolve_sprite_candidates(self, entry: dict, fallback_species: str = "") -> list[str]:
+    """Original sprite resolver using assets/sprites, now preferring local images/sprite first."""
+    candidates: list[str] = []
+
+    # ⭐ Prefer local modular sprite if present
+    local = _find_local_sprite(entry)
+    if local:
+        candidates.append(local)
+
+    # Existing manual override
+    spr = entry.get("Sprite", "")
+    if spr:
+        candidate = spr if os.path.isabs(spr) else os.path.join(ROOT_DIR, spr)
+        if self._exists(candidate):
+            candidates.append(candidate)
+
+    # …keep the rest of your original logic here (species/form -> assets/sprites)
+    # (Your current sanitize(), suffix logic, and extension loop remain unchanged)
+    def sanitize(name: str) -> str:
+        base = (name or "").strip().lower()
+        base = base.replace("♀", "f").replace("♂", "m")
+        base = base.replace("’", "").replace("'", "")
+        base = re.sub(r"[^\w\-\s\.]", "", base, flags=re.UNICODE)
+        base = re.sub(r"\s+", "_", base)
+        return base
+
+    species = entry.get("Species") or fallback_species or ""
+    base = sanitize(species)
+    formname = (entry.get("FormName", "") or "").lower()
+
+    suffix = ""
+    if "mega " in formname:
+        if "mega x" in formname: suffix = "-mega-x"
+        elif "mega y" in formname: suffix = "-mega-y"
+        else: suffix = "-mega"
+    elif "gigantamax" in formname or "gmax" in formname:
+        suffix = "-gmax"
+    elif "alolan" in formname: suffix = "-alola"
+    elif "galarian" in formname: suffix = "-galar"
+    elif "hisuian" in formname: suffix = "-hisui"
+    elif "paldean" in formname: suffix = "-paldea"
+    else:
+        custom = sanitize(formname)
+        if custom:
+            suffix = f"-{custom}"
+
+    exts = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+    for ext in exts:
+        if suffix:
+            candidates.append(os.path.join(ASSETS_SPRITES, f"{base}{suffix}{ext}"))
+        candidates.append(os.path.join(ASSETS_SPRITES, f"{base}{ext}"))
+
+    # As a last resort, fall back to the icon path (often present locally)
+    local_icon = entry.get("__icon_local")
+    if local_icon and os.path.isfile(local_icon):
+        candidates.append(local_icon)
+
+    return candidates
+
+def _load_forms_recursive(forms_dir: str) -> List[dict]:
+    out = []
+    if not os.path.isdir(forms_dir):
+        return out
+    for fdir in sorted(_list_dirs(forms_dir), key=natural_form_key):
+        entry_path = os.path.join(fdir, "entry.json")
+        data = _read_json(entry_path) if os.path.exists(entry_path) else {}
+        if not data:
+            print(f"[WARN] Missing/invalid form entry.json in {fdir}")
+            continue
+        data["Forms"] = _load_forms_recursive(os.path.join(fdir, "forms"))
+        data["__path"] = entry_path
+        data["__icon_local"] = _resolve_icon_for_folder(fdir)
+        out.append(data)
+    return out
+
+def _load_all_species() -> List[dict]:
+    species = []
+    if not os.path.isdir(DEX_DIR):
+        return species
+    for spath in sorted(_list_dirs(DEX_DIR)):
+        entry_path = os.path.join(spath, "entry.json")
+        if not os.path.exists(entry_path):
+            print(f"[WARN] No entry.json in {spath}")
+            continue
+        data = _read_json(entry_path)
+        if not data:
+            print(f"[WARN] Could not read data for {spath}")
+            continue
+        data["Forms"] = _load_forms_recursive(os.path.join(spath, "forms"))
+        data["__path"] = entry_path
+        data["__icon_local"] = _resolve_icon_for_folder(spath)
+        species.append(data)
+    return species
+
+def _ensure_species_folder(dexid: str, species_name: str) -> str:
+    """Return absolute folder path for species, creating it if needed.
+       Official (has DexID): '####_Species', else: 'Species' only.
+    """
+    clean_name = re.sub(r"[^\w\-\s]", "", species_name or "").strip()
+    clean_name = re.sub(r"\s+", "_", clean_name)
+    if dexid and dexid.isdigit():
+        folder = f"{int(dexid):04d}_{clean_name}"
+    else:
+        folder = clean_name or "NewSpecies"
+        base = folder; n = 2
+        while os.path.exists(os.path.join(DEX_DIR, folder)):
+            folder = f"{base}_{n}"; n += 1
+    abs_folder = os.path.join(DEX_DIR, folder)
+    os.makedirs(abs_folder, exist_ok=True)
+    os.makedirs(os.path.join(abs_folder, "sprites"), exist_ok=True)
+    return abs_folder
+
+def _save_entry_recursive(entry: dict, default_species: str = "") -> None:
+    """Write entry.json for this node and all its forms (using __path if present, else create new)."""
+    # Resolve path
+    path = entry.get("__path", "")
+    if not path:
+        # create new species or form path
+        if entry.get("FormName"):
+            # Form: must live under parent's forms directory; parent should have set __base_dir on child
+            base_dir = entry.get("__base_dir")  # provided during cascade from parent
+            forms_dir = os.path.join(base_dir, "forms")
+            os.makedirs(forms_dir, exist_ok=True)
+            # Prefix index if not present; fall back to unsorted '9999#'
+            form_folder = entry.get("__folder_name")
+            if not form_folder:
+                slug = sanitize_filename(entry.get("FormName", "form"))
+                form_folder = f"9999#{slug}" if not re.match(r"^\d+[#_]", slug or "") else slug
+            abs_dir = os.path.join(forms_dir, form_folder)
+            os.makedirs(os.path.join(abs_dir, "sprites"), exist_ok=True)
+            path = os.path.join(abs_dir, "entry.json")
+            entry["__path"] = path
+        else:
+            # Species
+            base_dir = _ensure_species_folder(str(entry.get("DexID","") or ""), entry.get("Species",""))
+            path = os.path.join(base_dir, "entry.json")
+            entry["__path"] = path
+
+    # Prepare a clean serializable dict (strip internal fields)
+    to_write = {}
+    for k, v in entry.items():
+        if k in ("__path", "__icon_local", "__base_dir", "__folder_name"):
+            continue
+        to_write[k] = v
+
+    # Write this node
+    _write_json(path, to_write)
+
+    # Cascade path info for children (forms)
+    base_dir = os.path.dirname(path)
+    for idx, f in enumerate(entry.get("Forms", []) or []):
+        f.setdefault("__base_dir", base_dir)  # so child knows where to live
+        # If child doesn't have an assigned folder, derive one from its index and name
+        if "__folder_name" not in f:
+            slug = sanitize_filename(f.get("FormName","form"))
+            f["__folder_name"] = f"{idx+1}#{slug}" if slug else f"{idx+1}#form"
+        _save_entry_recursive(f, default_species or entry.get("Species",""))
+
+# -------------------- UI (unchanged layout/behavior) --------------------
+class DexViewerFast(QWidget):
+    def __init__(self):
+        super().__init__()
+
+        # ---- Caches ----
+        self._exists_cache = {}
+        self._pix_cache: dict[Tuple[str, int, int], QPixmap] = {}
+
+        self.setWindowTitle("UPDex Viewer – Fast Variant")
+        self.resize(1100, 720)
+        ensure_dirs()
+
+        self.data = []                 # full data (list of species)
+        self.selected_path: List[int] = []  # indices path to selected node
+        self.filters_active = False
+        self.search_text = ""
+
+        root_layout = QVBoxLayout(self)
+
+        # ---------- Filters + Search ----------
+        filter_row = QHBoxLayout()
+        self.filter_tag = QComboBox(); self.filter_tag.addItems(["All"] + TAG_CHOICES)
+        self.filter_region = QComboBox(); self.filter_region.addItems(["All"] + REGIONS)
+        self.search_bar = QLineEdit(); self.search_bar.setPlaceholderText("Search Pokémon or Form...")
+
+        filter_row.addWidget(QLabel("Filter by Tag:")); filter_row.addWidget(self.filter_tag)
+        filter_row.addSpacing(12)
+        filter_row.addWidget(QLabel("Filter by Region:")); filter_row.addWidget(self.filter_region)
+        filter_row.addSpacing(12)
+        filter_row.addWidget(QLabel("Search:")); filter_row.addWidget(self.search_bar, 1)
+        filter_row.addStretch(1)
+        root_layout.addLayout(filter_row)
+
+        self.filter_tag.currentIndexChanged.connect(self.refresh_tree)
+        self.filter_region.currentIndexChanged.connect(self.refresh_tree)
+        self.search_bar.textChanged.connect(self.on_search_changed)
+
+        # ---------- Splitter ----------
+        splitter = QSplitter(Qt.Horizontal)
+        root_layout.addWidget(splitter, 1)
+
+        # ---------- Left Tree ----------
+        left_box = QVBoxLayout()
+        left_wrap = QWidget(); left_wrap.setLayout(left_box)
+        splitter.addWidget(left_wrap)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setRootIsDecorated(True)
+        self.tree.setFont(QFont("Segoe UI", 10))
+        left_box.addWidget(self.tree, 1)
+        self.tree.itemSelectionChanged.connect(self.load_selected)
+
+        row = QHBoxLayout()
+        self.expand_all_btn = QPushButton("Expand All")
+        self.collapse_all_btn = QPushButton("Collapse All")
+        self.expand_all_btn.clicked.connect(self.tree.expandAll)
+        self.collapse_all_btn.clicked.connect(self.tree.collapseAll)
+        row.addWidget(self.expand_all_btn); row.addWidget(self.collapse_all_btn)
+        left_box.addLayout(row)
+
+        # ---------- Right Details Panel with Tabs ----------
+        right = QWidget()
+        splitter.addWidget(right)
+        right_layout = QVBoxLayout(right)
+
+        from PySide6.QtWidgets import QTabWidget
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabPosition(QTabWidget.North)
+        self.tabs.setMovable(False)
+        right_layout.addWidget(self.tabs, 1)
+
+        # -------------------- Summary Tab --------------------
+        summary_tab = QWidget()
+        summary_layout = QVBoxLayout(summary_tab)
+        self.tabs.addTab(summary_tab, "Summary")
+
+        # Title + Sprite row
+        title_sprite_row = QHBoxLayout(); summary_layout.addLayout(title_sprite_row)
+
+        # Title/Form area
+        title_col = QVBoxLayout(); title_sprite_row.addLayout(title_col, 1)
+        self.header_name = QLabel("—"); self.header_name.setStyleSheet("font-weight:700; font-size:22px;")
+        title_col.addWidget(self.header_name)
+        self.header_dex = QLabel(""); self.header_dex.setStyleSheet("color:#666;")
+        title_col.addWidget(self.header_dex)
+
+        # Sprite preview
+        sprite_col = QVBoxLayout(); title_sprite_row.addLayout(sprite_col, 0)
+        self.sprite_label = QLabel(); self.sprite_label.setFixedSize(QSize(128, 128))
+        self.sprite_label.setFrameShape(QFrame.Box); self.sprite_label.setAlignment(Qt.AlignCenter)
+        self.sprite_label.setStyleSheet("background:#eee;")
+        sprite_col.addWidget(self.sprite_label, 0, Qt.AlignTop)
+
+        sprite_btns = QHBoxLayout()
+        self.load_sprite_btn = QPushButton("Load Sprite…"); sprite_btns.addWidget(self.load_sprite_btn)
+        self.load_icon_btn = QPushButton("Load Icon…");   sprite_btns.addWidget(self.load_icon_btn)
+        sprite_col.addLayout(sprite_btns)
+        self.load_sprite_btn.clicked.connect(self.pick_sprite_for_current)
+        self.load_icon_btn.clicked.connect(self.pick_icon_for_current)
+
+        # --- Details form inside Summary tab ---
+        form = QFormLayout(); summary_layout.addLayout(form)
+        self.dexid_edit = QLineEdit()
+        self.species_edit = QLineEdit()
+        self.formname_edit = QLineEdit()
+        form.addRow("DexID:", self.dexid_edit)
+        form.addRow("Species:", self.species_edit)
+        form.addRow("Form Name:", self.formname_edit)
+
+        region_row = QHBoxLayout()
+        self.region_combo = QComboBox(); self.region_combo.addItems(REGIONS)
+        region_row.addWidget(self.region_combo); region_row.addStretch(1)
+        form.addRow("Region:", region_row)
+
+        self.tags_edit = QLineEdit(); self.tags_edit.setPlaceholderText("Comma-separated (e.g., Mega, Regional Form)")
+        form.addRow("Tags:", self.tags_edit)
+
+        self.typing_edit = QLineEdit(); self.typing_edit.setPlaceholderText("e.g., Grass, Poison")
+        form.addRow("Typing:", self.typing_edit)
+
+        stats_row = QHBoxLayout()
+        self.hp = QSpinBox(); self.hp.setRange(0, 255); self.hp.setPrefix("HP ")
+        self.atk = QSpinBox(); self.atk.setRange(0, 255); self.atk.setPrefix("Atk ")
+        self.def_ = QSpinBox(); self.def_.setRange(0, 255); self.def_.setPrefix("Def ")
+        self.spa = QSpinBox(); self.spa.setRange(0, 255); self.spa.setPrefix("SpA ")
+        self.spd = QSpinBox(); self.spd.setRange(0, 255); self.spd.setPrefix("SpD ")
+        self.spe = QSpinBox(); self.spe.setRange(0, 255); self.spe.setPrefix("Spe ")
+        for w in (self.hp, self.atk, self.def_, self.spa, self.spd, self.spe):
+            w.setFixedWidth(90); stats_row.addWidget(w)
+        stats_row.addStretch(1)
+        form.addRow("Base Stats:", stats_row)
+
+        # -------------------- Learnset Tab --------------------
+        learn_tab = QWidget(); learn_layout = QVBoxLayout(learn_tab)
+        learn_layout.addWidget(QLabel("Learnset data will appear here."))
+        self.tabs.addTab(learn_tab, "Learnset")
+
+        # -------------------- Locations Tab --------------------
+        loc_tab = QWidget(); loc_layout = QVBoxLayout(loc_tab)
+        loc_layout.addWidget(QLabel("Encounter location data will appear here."))
+        self.tabs.addTab(loc_tab, "Locations")
+
+        # -------------------- Living Dex Tab --------------------
+        living_tab = QWidget(); living_layout = QVBoxLayout(living_tab)
+        living_layout.addWidget(QLabel("Living Dex tracking will appear here."))
+        self.tabs.addTab(living_tab, "Living Dex")
+
+        # ---- Persistent Family Tree section ----
+        self.family_frame = QFrame()
+        self.family_frame.setFrameShape(QFrame.StyledPanel)
+        self.family_frame.setStyleSheet("background:#f6f6f6; border:1px solid #ccc;")
+        family_layout = QVBoxLayout(self.family_frame)
+        family_layout.setContentsMargins(8, 4, 8, 4)
+
+        family_title = QLabel("Evolution Family")
+        family_title.setStyleSheet("font-weight:600; color:#444; margin-bottom:4px;")
+        family_layout.addWidget(family_title)
+
+        self.family_row = QHBoxLayout()
+        self.family_row.setSpacing(12)
+        family_layout.addLayout(self.family_row)
+
+        right_layout.addWidget(self.family_frame)
+
+        # ---- Persistent section below tabs ----
+        self.notes = QTextEdit()
+        self.notes.setPlaceholderText("Notes / Family Info")
+        self.notes.setFixedHeight(120)
+        right_layout.addWidget(self.notes)
+
+        self.edit_hint = QLabel("")
+        self.edit_hint.setStyleSheet("color:#666;")
+        right_layout.addWidget(self.edit_hint)
+
+
+
+        # ---------- Bottom Buttons ----------
+        buttons = QHBoxLayout(); root_layout.addLayout(buttons)
+        self.add_species_btn = QPushButton("Add Species")
+        self.add_form_btn = QPushButton("Add Form")
+        self.delete_btn = QPushButton("Delete")
+        self.save_btn = QPushButton("Save")
+        self.reload_btn = QPushButton("Reload")
+        for b in (self.add_species_btn, self.add_form_btn, self.delete_btn, self.save_btn, self.reload_btn):
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+
+        self.add_species_btn.clicked.connect(self.add_species)
+        self.add_form_btn.clicked.connect(self.add_form)
+        self.delete_btn.clicked.connect(self.delete_entry)
+        self.save_btn.clicked.connect(self.save_changes)
+        self.reload_btn.clicked.connect(self.load_file)
+
+        # Load data
+        self.load_file()
+
+    # ---------------------- Small utils ----------------------
+    def _exists(self, path: str) -> bool:
+        if path in self._exists_cache:
+            return self._exists_cache[path]
+        ok = os.path.exists(path)
+        self._exists_cache[path] = ok
+        return ok
+
+    def _pix(self, path: str, w: int, h: int) -> Optional[QPixmap]:
+        pm = QPixmap(path)
+        if pm.isNull():
+            return None
+        if pm.width() > w or pm.height() > h:
+            pm = pm.scaled(w, h, Qt.KeepAspectRatio, Qt.FastTransformation)
+        return pm
+
+    def style_form_label(self, label: QLabel, name: str):
+        font = label.font(); font.setItalic(True); label.setFont(font)
+        color = "black"; name_lower = (name or "").lower()
+        if "mega" in name_lower: color = "#0E4700"
+        elif "gigantamax" in name_lower or "gmax" in name_lower: color = "#5A025A"
+        elif "alolan" in name_lower: color = "#E97C00"
+        elif "galarian" in name_lower: color = "#A93BBE"
+        elif "hisuian" in name_lower: color = "#0CBAC0"
+        elif "paldean" in name_lower: color = "#5F0202"
+        label.setStyleSheet(f"color: {color}; font-style: italic;")
+
+    # ---------------------- File / Tree ----------------------
+    def on_search_changed(self, text):
+        self.search_text = text.strip().lower()
+        self.refresh_tree()
+
+    def load_file(self):
+        """Load from modular folder structure under ./dex/ (no nudex.json)."""
+        try:
+            if not os.path.isdir(DEX_DIR):
+                raise FileNotFoundError(f"Missing folder: {DEX_DIR}")
+            self.data = _load_all_species()
+        except Exception as e:
+            QMessageBox.critical(self, "Load Error", f"Failed to read modular data:\n{e}")
+            self.data = []
+            return
+        self._pix_cache.clear()
+        self._exists_cache.clear()
+        self.refresh_tree()
+
+
+    def _resolve_icon_path(self, mon: dict) -> str:
+        """Original icon resolver, now preferring local images/icon/ first."""
+        # ⭐ Prefer local modular icon if present
+        local_icon = _find_local_icon(mon)
+        if local_icon and os.path.isfile(local_icon):
+            return local_icon
+
+        # 1️⃣ Manual override (relative to ROOT_DIR or absolute)
+        manual_icon = mon.get("Icon", "")
+        if manual_icon:
+            candidate = manual_icon if os.path.isabs(manual_icon) else os.path.join(ROOT_DIR, manual_icon)
+            if self._exists(candidate):
+                return candidate
+
+        # 2️⃣ Automatic fallback by (Species, FormName) using assets/icons like original
+        def sanitize(name: str) -> str:
+            base = (name or "").strip().lower()
+            base = base.replace("♀", "f").replace("♂", "m")
+            base = base.replace("’", "").replace("'", "")
+            base = re.sub(r"[^\w\-\s\.]", "", base, flags=re.UNICODE)
+            base = re.sub(r"\s+", "_", base)
+            return base
+
+        species_name = sanitize(mon.get("Species", ""))
+        form_name = (mon.get("FormName", "") or "").lower()
+
+        suffix = ""
+        if "mega " in form_name:
+            if "mega x" in form_name: suffix = "-mega-x"
+            elif "mega y" in form_name: suffix = "-mega-y"
+            else: suffix = "-mega"
+        elif "gigantamax" in form_name or "gmax" in form_name:
+            suffix = "-gmax"
+        elif "alolan" in form_name: suffix = "-alola"
+        elif "galarian" in form_name: suffix = "-galar"
+        elif "hisuian" in form_name: suffix = "-hisui"
+        elif "paldean" in form_name: suffix = "-paldea"
+        else:
+            custom = sanitize(form_name)
+            if custom:
+                suffix = f"-{custom}"
+
+        base_icon = os.path.join(ASSETS_ICONS, f"{species_name}.png")
+        variant_icon = os.path.join(ASSETS_ICONS, f"{species_name}{suffix}.png") if suffix else None
+
+        if variant_icon and self._exists(variant_icon):
+            return variant_icon
+        if self._exists(base_icon):
+            return base_icon
+
+        fallback = os.path.join(ASSETS_ICONS, "000.png")
+        return fallback if self._exists(fallback) else base_icon
+
+    def _resolve_sprite_candidates(self, entry: dict, fallback_species: str = "") -> list[str]:
+        """Resolve sprite candidates, preferring local modular images first."""
+        candidates: list[str] = []
+
+        # ⭐ ALWAYS check for local modular sprite first
+        local_sprite = _find_local_sprite(entry)
+        if local_sprite and os.path.isfile(local_sprite):
+            candidates.append(local_sprite)
+
+        # 1️⃣ Manual override (explicit Sprite path)
+        spr = entry.get("Sprite", "")
+        if spr:
+            candidate = spr if os.path.isabs(spr) else os.path.join(ROOT_DIR, spr)
+            if self._exists(candidate):
+                candidates.append(candidate)
+
+        # 2️⃣ Fallback: global assets lookup (the rest of your old logic below)
+        def sanitize(name: str) -> str:
+            base = (name or "").strip().lower()
+            base = base.replace("♀", "f").replace("♂", "m")
+            base = base.replace("’", "").replace("'", "")
+            base = re.sub(r"[^\w\-\s\.]", "", base, flags=re.UNICODE)
+            base = re.sub(r"\s+", "_", base)
+            return base
+
+        species = entry.get("Species") or fallback_species or ""
+        base = sanitize(species)
+        formname = (entry.get("FormName", "") or "").lower()
+
+        suffix = ""
+        if "mega " in formname:
+            if "mega x" in formname: suffix = "-mega-x"
+            elif "mega y" in formname: suffix = "-mega-y"
+            else: suffix = "-mega"
+        elif "gigantamax" in formname or "gmax" in formname:
+            suffix = "-gmax"
+        elif "alolan" in formname: suffix = "-alola"
+        elif "galarian" in formname: suffix = "-galar"
+        elif "hisuian" in formname: suffix = "-hisui"
+        elif "paldean" in formname: suffix = "-paldea"
+        else:
+            custom = sanitize(formname)
+            if custom:
+                suffix = f"-{custom}"
+
+        exts = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        for ext in exts:
+            if suffix:
+                candidates.append(os.path.join(ASSETS_SPRITES, f"{base}{suffix}{ext}"))
+            candidates.append(os.path.join(ASSETS_SPRITES, f"{base}{ext}"))
+
+        # 3️⃣ Final fallback — icon if all else fails
+        local_icon = entry.get("__icon_local")
+        if local_icon and os.path.isfile(local_icon):
+            candidates.append(local_icon)
+
+        return candidates
+
+    def _first_existing(self, paths: List[str]) -> Optional[str]:
+        for p in paths:
+            if self._exists(p):
+                return p
+        return None
+
+    def _pix_icon(self, mon: dict) -> QPixmap:
+        path = self._resolve_icon_path(mon)
+        pm = QPixmap(path)
+        if pm.isNull():
+            placeholder = QPixmap(32, 32)
+            placeholder.fill(QColor("#cccccc"))
+            return placeholder
+        return pm
+
+    def _pix_type(self, typename: str) -> Optional[QPixmap]:
+        path = os.path.join(ASSETS_TYPES, f"{typename.lower()}.png")
+        return self._pix(path, 32, 14)
+
+    def _pix_sprite(self, entry: dict, fallback_species: str = "") -> Optional[QPixmap]:
+        path = self._first_existing(self._resolve_sprite_candidates(entry, fallback_species))
+        if not path:
+            return None
+        return self._pix(path, 96, 96)
+    
+    def _populate_family_tree(self, entry: dict):
+        """Populate the persistent family_frame with small sprites for this Pokémon's immediate forms."""
+        # Clear old items
+        while self.family_row.count():
+            item = self.family_row.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        entry_path = entry.get("__path", "")
+        if not entry_path:
+            return
+
+        # Get current root and its forms
+        try:
+            root = self.data[self.selected_path[0]]
+        except Exception:
+            root = entry
+
+        all_members = [root] + (root.get("Forms", []) or [])
+        for member in all_members:
+            # Sprite thumbnail
+            pm = self._pix_sprite(member, fallback_species=root.get("Species", ""))
+            lbl = QLabel()
+            lbl.setFixedSize(64, 64)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setPixmap(pm if pm else QPixmap(64, 64))
+            lbl.setStyleSheet("border:1px solid #bbb; background:white;")
+            self.family_row.addWidget(lbl)
+
+            # Name label
+            name = member.get("FormName") or member.get("Species", "")
+            name_lbl = QLabel(name)
+            name_lbl.setAlignment(Qt.AlignHCenter)
+            name_lbl.setStyleSheet("font-size:9pt; color:#333;")
+            name_col = QVBoxLayout()
+            name_wrap = QWidget()
+            name_wrap.setLayout(name_col)
+            name_col.addWidget(lbl)
+            name_col.addWidget(name_lbl)
+            self.family_row.addWidget(name_wrap)
+
+
+    def _row_widget(self, mon: dict) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 1, 4, 1)
+        lay.setSpacing(6)
+
+        # Dex ID (base species only)
+        if not mon.get("FormName"):
+            did = mon.get("DexID")
+            if isinstance(did, int): dex_text = f"#{did:03d}"
+            elif isinstance(did, str): dex_text = f"#{did}"
+            else: dex_text = "#——"
+            dex_label = QLabel(dex_text)
+            dex_label.setStyleSheet("color:#777; font-weight:500; max-width:42px; font-size:7pt;")
+            lay.addWidget(dex_label)
+
+        # Icon
+        icon_label = IconLabel()
+        pm = self._pix_icon(mon)
+        icon_label.setFixedSize(32, 32)
+        icon_label.setAlignment(Qt.AlignCenter)
+        icon_label.setScaledContents(False)
+        icon_label.setPixmap(pm)
+        lay.addWidget(icon_label)
+        lay.addSpacing(4)
+
+        # Name / Form
+        display_name = mon.get("FormName") or mon.get("Species", "Unknown")
+        name_label = QLabel(display_name)
+        name_label.setStyleSheet("font-weight:500; font-size:10pt; min-width:130px;")
+        if mon.get("FormName"):
+            self.style_form_label(name_label, mon.get("FormName",""))
+        lay.addWidget(name_label, 1)
+
+        # Type chips
+        types = mon.get("Typing", [])
+        if isinstance(types, str):
+            types = [t.strip() for t in types.split(",") if t.strip()]
+        for t in types:
+            tpix = self._pix_type(t)
+            if tpix:
+                tlabel = QLabel(); tlabel.setPixmap(tpix)
+                lay.addWidget(tlabel)
+
+        return w
+
+    def refresh_tree(self):
+        self.tree.clear()
+        tag_filter = self.filter_tag.currentText()
+        region_filter = self.filter_region.currentText()
+        self.filters_active = not (tag_filter == "All" and region_filter == "All")
+        search = self.search_text
+
+        self.set_edit_enabled(True)
+        self.edit_hint.setText("")
+
+        def form_matches(f: dict) -> bool:
+            tags = f.get("Tags", [])
+            region = f.get("Region", "")
+            tag_ok = (tag_filter == "All") or (tag_filter in tags)
+            region_ok = (region_filter == "All") or (region_filter == region)
+            return tag_ok and region_ok
+
+        def base_matches(mon: dict) -> bool:
+            if region_filter == "All":
+                return True
+            return mon.get("Region", "") == region_filter
+
+        def collect_forms(forms, out_list, root_idx, prefix_path):
+            for j, f in enumerate(forms):
+                path = [root_idx] + prefix_path + [j]
+                name = f.get("FormName", "")
+                if form_matches(f):
+                    out_list.append((path, name, f))
+                collect_forms(f.get("Forms", []), out_list, root_idx, prefix_path + [j])
+
+        # Normal nested (editing enabled)
+        if not self.filters_active:
+            for i, mon in enumerate(self.data):
+                if search:
+                    sp = (mon.get("Species", "") or "").lower()
+                    form_names = [ (f.get("FormName","") or "").lower() for f in mon.get("Forms", []) ]
+                    if (search not in sp) and not any(search in fn for fn in form_names):
+                        continue
+
+                base_item = QTreeWidgetItem(self.tree)
+                base_item.setData(0, Qt.UserRole, {"path": [i], "is_root": True})
+                self.tree.setItemWidget(base_item, 0, self._row_widget(mon))
+
+                self._add_forms_to_tree(mon.get("Forms", []), base_item, root_idx=i, prefix_path=[], root_species=mon)
+            self.clear_fields()
+            self.tree.collapseAll()
+            return
+
+        # Filtered flat list
+        for i, mon in enumerate(self.data):
+            if tag_filter == "All" and base_matches(mon):
+                base = QTreeWidgetItem(self.tree)
+                base.setData(0, Qt.UserRole, {"path": [i], "is_root": True})
+                self.tree.setItemWidget(base, 0, self._row_widget(mon))
+
+            matches = []
+            collect_forms(mon.get("Forms", []), matches, root_idx=i, prefix_path=[])
+            for path, _name, form_node in matches:
+                row = QTreeWidgetItem(self.tree)
+                row.setData(0, Qt.UserRole, {"path": path, "is_root": False})
+                merged = deepcopy(form_node)
+                for k, v in mon.items():
+                    if k not in merged or merged[k] in (None, "", [], {}, 0):
+                        merged[k] = v
+                self.tree.setItemWidget(row, 0, self._row_widget(merged))
+
+        self.clear_fields()
+
+    def _add_forms_to_tree(self, forms, parent_item, root_idx: int, prefix_path: list, root_species: dict):
+        for j, f in enumerate(forms):
+            if self.search_text:
+                s = self.search_text
+                if s not in (f.get("FormName","") or "").lower() and s not in (f.get("Species","") or "").lower():
+                    continue
+
+            merged = deepcopy(f)
+            for k, v in root_species.items():
+                if k not in merged or merged[k] in (None, "", [], {}, 0):
+                    merged[k] = v
+
+            child = QTreeWidgetItem(parent_item)
+            path = [root_idx] + prefix_path + [j]
+            child.setData(0, Qt.UserRole, {"path": path, "is_root": False})
+            self.tree.setItemWidget(child, 0, self._row_widget(merged))
+            self._add_forms_to_tree(f.get("Forms", []), child, root_idx, prefix_path + [j], root_species)
+
+    # ---------------------- Selection / Details ----------------------
+    def find_path(self, item: QTreeWidgetItem) -> List[int]:
+        path = []
+        while item:
+            parent = item.parent()
+            if parent:
+                path.insert(0, parent.indexOfChild(item))
+            else:
+                path.insert(0, self.tree.indexOfTopLevelItem(item))
+            item = parent
+        return path
+
+    def get_entry_by_path(self, path: List[int]) -> dict:
+        node = self.data[path[0]]
+        for i in path[1:]:
+            node = node.get("Forms", [])[i]
+        return node
+
+    def load_selected(self):
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        item = items[0]
+        meta = item.data(0, Qt.UserRole) or {}
+        path = meta.get("path")
+        is_root = bool(meta.get("is_root"))
+        if not path:
+            path = self.find_path(item)
+            is_root = (len(path) == 1)
+        self.selected_path = path
+        try:
+            entry = self.get_entry_by_path(path)
+        except Exception:
+            return
+        self.populate_right_panel(entry, is_root=is_root and not self.filters_active)
+        self.set_edit_enabled(True)
+        self.edit_hint.setText("")
+
+    def populate_right_panel(self, entry: dict, is_root: bool):
+        """Populate right-side info panel (Summary tab + persistent sections)."""
+        form_name = entry.get("FormName", "")
+        dex = entry.get("DexID", "")
+        species_name = entry.get("Species", "")
+
+        if not species_name and self.selected_path:
+            try:
+                root_entry = self.data[self.selected_path[0]]
+                species_name = root_entry.get("Species", "")
+                if not dex:
+                    dex = root_entry.get("DexID", "")
+            except Exception:
+                species_name, dex = "", ""
+
+        # --- Header + form label handling ---
+        if not hasattr(self, "header_form_label"):
+            self.header_form_label = QLabel()
+            self.header_form_label.setStyleSheet(
+                "font-style:italic; color:#444; font-size:16px; margin-top:0px; margin-bottom:0px;"
+            )
+            parent_layout = self.header_name.parentWidget().layout()
+            header_index = parent_layout.indexOf(self.header_name)
+            parent_layout.insertWidget(header_index + 1, self.header_form_label)
+
+        self.header_name.setText(species_name or "—")
+        self.header_name.setStyleSheet("font-weight:700; font-size:22px; margin-bottom:0px;")
+
+        if form_name:
+            self.header_form_label.setText(form_name)
+            self.header_form_label.show()
+        else:
+            self.header_form_label.hide()
+
+        if not dex and self.selected_path:
+            try:
+                dex = self.data[self.selected_path[0]].get("DexID", "")
+            except Exception:
+                dex = ""
+        self.header_dex.setText(f"Dex #{dex}" if dex else "")
+        self.header_dex.setStyleSheet("color:#666; margin-top:2px;")
+
+        # --- Populate editable Summary fields ---
+        if is_root:
+            self.dexid_edit.setText(entry.get("DexID", ""))
+            self.species_edit.setText(entry.get("Species", ""))
+            self.formname_edit.setText(entry.get("FormName", ""))
+        else:
+            root = self.data[self.selected_path[0]]
+            self.dexid_edit.setText(root.get("DexID", ""))
+            self.species_edit.setText(root.get("Species", ""))
+            self.formname_edit.setText(entry.get("FormName", ""))
+
+        region = entry.get("Region", "") or ""
+        if region not in REGIONS:
+            region = "Unknown Regions"
+        self.region_combo.setCurrentIndex(REGIONS.index(region))
+
+        tags = entry.get("Tags", [])
+        if isinstance(tags, list):
+            self.tags_edit.setText(", ".join(tags))
+        elif isinstance(tags, str):
+            self.tags_edit.setText(tags)
+        else:
+            self.tags_edit.clear()
+
+        typing_val = entry.get("Typing", "")
+        if isinstance(typing_val, list):
+            typing_val = ", ".join(typing_val)
+        self.typing_edit.setText(typing_val)
+
+        bs = entry.get("BaseStats", {})
+        self.hp.setValue(int(bs.get("HP", 0) or 0))
+        self.atk.setValue(int(bs.get("Atk", 0) or 0))
+        self.def_.setValue(int(bs.get("Def", 0) or 0))
+        self.spa.setValue(int(bs.get("SpA", 0) or 0))
+        self.spd.setValue(int(bs.get("SpD", 0) or 0))
+        self.spe.setValue(int(bs.get("Spe", 0) or 0))
+
+        # --- Sprite preview ---
+        pm = self._pix_sprite(entry, fallback_species=self.data[self.selected_path[0]].get("Species", ""))
+        if pm:
+            self.sprite_label.setPixmap(pm)
+        else:
+            ph = QPixmap(128, 128)
+            ph.fill(QColor("#dddddd"))
+            self.sprite_label.setPixmap(ph)
+
+        # --- Update Notes persistent panel ---
+        if hasattr(self, "notes") and isinstance(self.notes, QTextEdit):
+            self.notes.setPlainText(entry.get("Notes", "") or "")
+
+        # --- Populate Learnset + Locations tabs ---
+        entry_path = entry.get("__path", "")
+        if entry_path and os.path.isfile(entry_path):
+            base_dir = os.path.dirname(entry_path)
+            learn_dir = os.path.join(base_dir, "learnsets")
+            loc_dir = os.path.join(base_dir, "locations")
+
+            learn_entries = _read_texts_from_dir(learn_dir)
+            loc_entries = _read_texts_from_dir(loc_dir)
+
+            learn_text = "\n\n".join(learn_entries) if learn_entries else "No learnset data found."
+            loc_text = "\n\n".join(loc_entries) if loc_entries else "No location data found."
+
+            for i in range(self.tabs.count()):
+                tab_name = self.tabs.tabText(i)
+                if tab_name == "Learnset":
+                    child = self.tabs.widget(i).findChild(QLabel)
+                    if child:
+                        child.setText(learn_text)
+                elif tab_name == "Locations":
+                    child = self.tabs.widget(i).findChild(QLabel)
+                    if child:
+                        child.setText(loc_text)
+                elif tab_name == "Living Dex":
+                    child = self.tabs.widget(i).findChild(QLabel)
+                    if child:
+                        child.setText("Living Dex tracking unavailable yet.")
+
+        # --- Populate Family Tree section ---
+        self._populate_family_tree(entry)
+        
+
+    # ---------------------- Sprite/Icon Picking (unchanged) ----------------------
+    def set_edit_enabled(self, enabled: bool):
+        for w in (
+            self.dexid_edit, self.species_edit, self.formname_edit,
+            self.region_combo, self.tags_edit, self.typing_edit,
+            self.hp, self.atk, self.def_, self.spa, self.spd, self.spe,
+            self.load_sprite_btn, self.load_icon_btn
+        ):
+            w.setEnabled(enabled)
+
+    def pick_sprite_for_current(self):
+        """Open file picker within this Pokémon's images/sprite folder."""
+        if not self.selected_path:
+            return
+
+        entry = self.get_entry_by_path(self.selected_path)
+        entry_path = entry.get("__path", "")
+        start_dir = ""
+
+        if entry_path and os.path.isfile(entry_path):
+            base_dir = os.path.dirname(entry_path)
+            start_dir = os.path.join(base_dir, "images", "sprite")
+            os.makedirs(start_dir, exist_ok=True)
+        else:
+            start_dir = os.path.join(ROOT_DIR, "assets", "sprites")
+
+        fname, _ = QFileDialog.getOpenFileName(
+            self, "Select Sprite Image", start_dir,
+            "Images (*.png *.jpg *.jpeg *.gif *.webp)"
+        )
+        if not fname:
+            return
+
+        try:
+            rel = os.path.relpath(fname, ROOT_DIR)
+            entry["Sprite"] = rel.replace("\\", "/") if not rel.startswith("..") else fname
+        except Exception:
+            entry["Sprite"] = fname
+
+        pm = self._pix_sprite(entry, fallback_species=self.data[self.selected_path[0]].get("Species", ""))
+        if pm:
+            self.sprite_label.setPixmap(pm)
+
+
+    def pick_icon_for_current(self):
+        """Open file picker within this Pokémon's images/icon folder."""
+        if not self.selected_path:
+            return
+
+        entry = self.get_entry_by_path(self.selected_path)
+        entry_path = entry.get("__path", "")
+        start_dir = ""
+
+        if entry_path and os.path.isfile(entry_path):
+            base_dir = os.path.dirname(entry_path)
+            start_dir = os.path.join(base_dir, "images", "icon")
+            os.makedirs(start_dir, exist_ok=True)
+        else:
+            start_dir = os.path.join(ROOT_DIR, "assets", "icons")
+
+        fname, _ = QFileDialog.getOpenFileName(
+            self, "Select Icon Image", start_dir,
+            "Images (*.png *.jpg *.jpeg *.gif *.webp)"
+        )
+        if not fname:
+            return
+
+        try:
+            rel = os.path.relpath(fname, ROOT_DIR)
+            entry["Icon"] = rel.replace("\\", "/") if not rel.startswith("..") else fname
+        except Exception:
+            entry["Icon"] = fname
+
+        # refresh current row in tree
+        items = self.tree.selectedItems()
+        if items:
+            item = items[0]
+            meta = item.data(0, Qt.UserRole) or {}
+            path = meta.get("path") or self.find_path(item)
+            try:
+                node = self.get_entry_by_path(path)
+                self.tree.setItemWidget(item, 0, self._row_widget(node))
+            except Exception:
+                self.refresh_tree()
+
+    # ---------------------- CRUD ----------------------
+    def clear_fields(self):
+        self.selected_path = []
+        self.header_name.setText("—")
+        self.header_dex.setText("")
+        self.dexid_edit.clear()
+        self.species_edit.clear()
+        self.formname_edit.clear()
+        try:
+            self.region_combo.setCurrentIndex(max(0, REGIONS.index("Kanto") if "Kanto" in REGIONS else 0))
+        except ValueError:
+            self.region_combo.setCurrentIndex(0)
+        self.tags_edit.clear()
+        self.typing_edit.clear()
+        for s in (self.hp, self.atk, self.def_, self.spa, self.spd, self.spe):
+            s.setValue(0)
+        ph = QPixmap(128, 128); ph.fill(QColor("#dddddd")); self.sprite_label.setPixmap(ph)
+
+    def add_species(self):
+        """Create a new species folder + full structure automatically."""
+        if self.filters_active:
+            QMessageBox.information(self, "Filters Active", "Clear filters to add species.")
+            return
+
+        # ----- Step 1: Determine folder path -----
+        dexid = self.dexid_edit.text().strip()
+        species_name = self.species_edit.text().strip() or "NewSpecies"
+        folder = _ensure_species_folder(dexid, species_name)
+
+        # ----- Step 2: Create full sub-structure -----
+        subfolders = [
+            os.path.join(folder, "images", "icon"),
+            os.path.join(folder, "images", "sprite"),
+            os.path.join(folder, "forms"),
+            os.path.join(folder, "learnsets"),
+            os.path.join(folder, "locations"),
+        ]
+        for sf in subfolders:
+            os.makedirs(sf, exist_ok=True)
+
+        # ----- Step 3: Create or copy entry.json -----
+        template_path = os.path.join(ASSETS_DIR, "assets", "template", "entry.json")
+        entry_path = os.path.join(folder, "entry.json")
+        if os.path.isfile(template_path):
+            shutil.copy2(template_path, entry_path)
+        else:
+            default_data = {
+                "DexID": dexid,
+                "Species": species_name,
+                "Region": "Unknown Regions",
+                "Typing": [],
+                "Forms": [],
+                "BaseStats": {
+                    "HP": 0, "Atk": 0, "Def": 0, "SpA": 0, "SpD": 0, "Spe": 0
+                },
+                "Tags": [],
+                "Notes": ""
+            }
+            _write_json(entry_path, default_data)
+
+        # ----- Step 4: Load and append into memory -----
+        new_data = _read_json(entry_path)
+        new_data["__path"] = entry_path
+        new_data["__icon_local"] = _resolve_icon_for_folder(folder)
+        self.data.append(new_data)
+        self.refresh_tree()
+
+    def add_form(self):
+        """Create a new form under the selected species with full folder structure."""
+        item = self.tree.currentItem()
+        if not item:
+            QMessageBox.warning(self, "No Selection", "Please select a Pokémon or form first.")
+            return
+
+        meta = item.data(0, Qt.UserRole) or {}
+        path = meta.get("path") or self.find_path(item)
+        entry = self.get_entry_by_path(path)
+        root_entry = self.data[path[0]]
+        species_folder = os.path.dirname(root_entry.get("__path", ""))
+
+        # ----- Step 1: Determine next form number -----
+        forms_dir = os.path.join(species_folder, "forms")
+        os.makedirs(forms_dir, exist_ok=True)
+        existing = [d for d in os.listdir(forms_dir) if os.path.isdir(os.path.join(forms_dir, d))]
+        next_index = len(existing) + 1
+
+        form_name = entry.get("FormName", "") or "New Form"
+        form_slug = sanitize_filename(form_name)
+        form_folder = f"{next_index}#{form_slug or 'form'}"
+        abs_dir = os.path.join(forms_dir, form_folder)
+
+        # ----- Step 2: Create sub-structure -----
+        for sf in [
+            os.path.join(abs_dir, "images", "icon"),
+            os.path.join(abs_dir, "images", "sprite"),
+            os.path.join(abs_dir, "learnsets"),
+            os.path.join(abs_dir, "locations")
+        ]:
+            os.makedirs(sf, exist_ok=True)
+
+        # ----- Step 3: Build form data (clone from parent if possible) -----
+        new_form = {
+            "_uid": str(uuid.uuid4()),
+            "FormName": form_name,
+            "Typing": entry.get("Typing", root_entry.get("Typing", [])),
+            "Region": entry.get("Region", root_entry.get("Region", "Unknown Regions")),
+            "BaseStats": deepcopy(entry.get("BaseStats", root_entry.get("BaseStats", {}))),
+            "Abilities": deepcopy(entry.get("Abilities", root_entry.get("Abilities", []))),
+            "HiddenAbilities": deepcopy(entry.get("HiddenAbilities", root_entry.get("HiddenAbilities", []))),
+            "Pokedex": entry.get("Pokedex", root_entry.get("Pokedex", "")),
+            "Tags": [],
+            "Sprite": "",
+            "Forms": []
+        }
+
+        entry_path = os.path.join(abs_dir, "entry.json")
+        _write_json(entry_path, new_form)
+        new_form["__path"] = entry_path
+        new_form["__icon_local"] = _resolve_icon_for_folder(abs_dir)
+
+        # ----- Step 4: Insert into memory and refresh -----
+        entry.setdefault("Forms", []).append(new_form)
+        self.refresh_tree()
+
+    def delete_entry(self):
+        if self.filters_active:
+            QMessageBox.information(self, "Filters Active", "Clear filters to delete items.")
+            return
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        path = self.find_path(items[0])
+        if len(path) == 1:
+            # Delete species (and its folder) on save
+            del self.data[path[0]]
+        else:
+            parent_path = path[:-1]
+            parent = self.get_entry_by_path(parent_path)
+            del parent["Forms"][path[-1]]
+        self.refresh_tree()
+
+    def save_changes(self):
+        """Persist current in-memory data to modular entry.json files (creates folders as needed)."""
+        try:
+            # First, wipe any species that were removed: we rebuild disk state from memory
+            # Strategy: compute current disk species folders, then after write, remove orphans.
+            disk_species = set(os.listdir(DEX_DIR)) if os.path.isdir(DEX_DIR) else set()
+            written_species = set()
+
+            # Write each species + its forms
+            for mon in self.data:
+                # Determine (or create) species folder
+                dexid = str(mon.get("DexID") or "")
+                folder = ""
+                if "__path" in mon and mon["__path"]:
+                    folder = os.path.dirname(mon["__path"])
+                    if not os.path.isdir(folder):
+                        folder = _ensure_species_folder(dexid, mon.get("Species",""))
+                else:
+                    folder = _ensure_species_folder(dexid, mon.get("Species",""))
+                    mon["__path"] = os.path.join(folder, "entry.json")
+
+                # Save species and cascade to forms
+                _save_entry_recursive(mon)
+                written_species.add(os.path.basename(folder))
+
+            # Remove orphaned species folders (that are not in memory anymore)
+            for folder_name in sorted(disk_species):
+                if folder_name not in written_species:
+                    candidate = os.path.join(DEX_DIR, folder_name)
+                    try:
+                        shutil.rmtree(candidate)
+                        print(f"[INFO] Deleted removed species folder: {candidate}")
+                    except Exception as e:
+                        print(f"[WARN] Could not delete {candidate}: {e}")
+
+            QMessageBox.information(self, "Saved", "Changes saved to modular /dex/ folders.")
+            # Reload to pick up any new __path / icon state
+            self.load_file()
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", f"Failed to save modular data:\n{e}")
+
+    def save_changes(self):
+        """Persist current in-memory data to modular entry.json files (creates folders as needed)."""
+        try:
+            # Persist current Notes edits if any
+            if hasattr(self, "notes") and self.selected_path:
+                try:
+                    entry = self.get_entry_by_path(self.selected_path)
+                    entry["Notes"] = self.notes.toPlainText()
+                except Exception:
+                    pass
+
+            # First, wipe any species that were removed: we rebuild disk state from memory
+            # Strategy: compute current disk species folders, then after write, remove orphans.
+            disk_species = set(os.listdir(DEX_DIR)) if os.path.isdir(DEX_DIR) else set()
+            written_species = set()
+
+            # Write each species + its forms
+            for mon in self.data:
+                dexid = str(mon.get("DexID") or "")
+                folder = ""
+                if "__path" in mon and mon["__path"]:
+                    folder = os.path.dirname(mon["__path"])
+                    if not os.path.isdir(folder):
+                        folder = _ensure_species_folder(dexid, mon.get("Species",""))
+                else:
+                    folder = _ensure_species_folder(dexid, mon.get("Species",""))
+                    mon["__path"] = os.path.join(folder, "entry.json")
+
+                _save_entry_recursive(mon)
+                written_species.add(os.path.basename(folder))
+
+            # Remove orphaned species folders (that are not in memory anymore)
+            for folder_name in sorted(disk_species):
+                if folder_name not in written_species:
+                    candidate = os.path.join(DEX_DIR, folder_name)
+                    try:
+                        shutil.rmtree(candidate)
+                        print(f"[INFO] Deleted removed species folder: {candidate}")
+                    except Exception as e:
+                        print(f"[WARN] Could not delete {candidate}: {e}")
+
+            QMessageBox.information(self, "Saved", "Changes saved to modular /dex/ folders.")
+            self.load_file()
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", f"Failed to save modular data:\n{e}")
+
+# ---------------------- Run App ----------------------
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    w = DexViewerFast()
+    w.show()
+    sys.exit(app.exec())

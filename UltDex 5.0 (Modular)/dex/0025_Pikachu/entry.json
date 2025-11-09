@@ -1,0 +1,49 @@
+{
+  "DexID": "0025",
+  "Species": "Pikachu",
+  "Region": "Kanto",
+  "Generation": 1,
+  "Typing": [
+    "Electric"
+  ],
+  "Abilities": [
+    ""
+  ],
+  "HiddenAbilities": [
+    ""
+  ],
+  "BaseStats": {
+    "HP": 35,
+    "Atk": 55,
+    "Def": 40,
+    "SpA": 50,
+    "SpD": 50,
+    "Spe": 90
+  },
+  "EvolvesFrom": {
+    "Species": "",
+    "Method": ""
+  },
+  "Evolutions": [
+    {
+      "To": "",
+      "Method": "",
+      "Item": "",
+      "Region": "",
+      "Canon": true
+    },
+    {
+      "To": "",
+      "Method": "",
+      "Item": "",
+      "Region": "",
+      "Canon": true
+    }
+  ],
+  "Notes": "",
+  "FormName": "",
+  "Tags": [],
+  "Canon": true,
+  "Anchor": true,
+  "AnchorManual": false
+}

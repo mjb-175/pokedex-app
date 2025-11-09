@@ -1,0 +1,30 @@
+{
+  "FormName": "Alolan Raichu",
+  "Region": "Alola",
+  "Tags": [
+    "Regional Form"
+  ],
+  "Typing": [
+    "Electric",
+    "Psychic"
+  ],
+  "Abilities": [
+    "Surge Surfer"
+  ],
+  "HiddenAbilities": [
+    "Lightning Rod"
+  ],
+  "BaseStats": {
+    "HP": 60,
+    "Atk": 85,
+    "Def": 50,
+    "SpA": 95,
+    "SpD": 85,
+    "Spe": 110
+  },
+  "Canon": true,
+  "Notes": "A regional variant of Raichu that uses its psychic powers to surf on its tail. Evolves from Pikachu when exposed to a Thunder Stone in Alola.",
+  "DexID": "0026",
+  "Species": "Raichu",
+  "SortIndex": 1
+}

@@ -1,0 +1,31 @@
+{
+  "FormName": "Spiky-eared Pichu",
+  "Typing": [
+    "Electric"
+  ],
+  "Region": "Kanto",
+  "BaseStats": {
+    "HP": 20,
+    "Atk": 40,
+    "Def": 15,
+    "SpA": 35,
+    "SpD": 35,
+    "Spe": 60
+  },
+  "Abilities": [
+    "Static"
+  ],
+  "HiddenAbilities": [
+    "Lightning Rod"
+  ],
+  "Pokedex": "",
+  "Tags": [
+    "Unique Individual"
+  ],
+  "Sprite": "dex/0172_Pichu/forms/spiky-eared/images/sprite/pichu-spiky-eared.png",
+  "Notes": "",
+  "DexID": "0172",
+  "Species": "Pichu",
+  "Canon": true,
+  "SortIndex": 1
+}

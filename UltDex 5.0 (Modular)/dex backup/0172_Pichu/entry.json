@@ -1,0 +1,29 @@
+{
+  "DexID": "0172",
+  "Species": "Pichu",
+  "Region": "Kanto",
+  "Generation": 2,
+  "Typing": [
+    "Electric"
+  ],
+  "Abilities": [
+    "Static"
+  ],
+  "HiddenAbilities": [
+    "Lightning Rod"
+  ],
+  "BaseStats": {
+    "HP": 20,
+    "Atk": 40,
+    "Def": 15,
+    "SpA": 35,
+    "SpD": 35,
+    "Spe": 60
+  },
+  "Tags": [],
+  "Canon": true,
+  "Notes": "",
+  "Sprite": "dex/0172_Pichu/images/sprite/pichu.png",
+  "Icon": "dex/0172_Pichu/images/icon/pichu.png",
+  "FormName": ""
+}

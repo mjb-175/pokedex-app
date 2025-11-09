@@ -1,0 +1,40 @@
+{
+  "Pichu": {
+    "Root": "Pichu",
+    "Chain": [
+      {
+        "From": "Pichu",
+        "To": [
+          {
+            "Species": "Pikachu"
+          }
+        ],
+        "Method": "LevelUp",
+        "Item": "",
+        "Conditions": []
+      },
+      {
+        "From": "Pikachu",
+        "To": [
+          {
+            "Species": "Raichu"
+          }
+        ],
+        "Method": "LevelUp",
+        "Item": "",
+        "Conditions": []
+      },
+      {
+        "From": "Pikachu",
+        "To": [
+          {
+            "Species": "Gorochu"
+          }
+        ],
+        "Method": "LevelUp",
+        "Item": "",
+        "Conditions": []
+      }
+    ]
+  }
+}

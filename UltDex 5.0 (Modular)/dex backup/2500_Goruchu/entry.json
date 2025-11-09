@@ -1,0 +1,29 @@
+{
+  "DexID": "2500",
+  "Species": "Gorochu",
+  "Region": "Unknown Regions",
+  "Generation": 9,
+  "Typing": [
+    "Electric",
+    "Fire"
+  ],
+  "Abilities": [
+    "Volt Rush"
+  ],
+  "HiddenAbilities": [
+    "Iron Fist"
+  ],
+  "BaseStats": {
+    "HP": 75,
+    "Atk": 110,
+    "Def": 70,
+    "SpA": 90,
+    "SpD": 70,
+    "Spe": 105
+  },
+  "Tags": [],
+  "Canon": false,
+  "Notes": "A fan-created evolution of Pikachu said to channel primal lightning and fighting spirit through its horns. It evolves from Pikachu when exposed to a mysterious Fighting Stone found only in distant regions.",
+  "Icon": "assets/000.png",
+  "FormName": ""
+}

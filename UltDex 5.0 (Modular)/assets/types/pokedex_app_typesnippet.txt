@@ -1,0 +1,43 @@
+# --- snippet only: partial replacement for pokedex_app.py ---
+# Add this helper method just above populate_list()
+    def _create_entry_widget(self, entry):
+        """Custom widget for list: sprite + name + types + main ability"""
+        from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(4, 1, 4, 1)
+        h.setSpacing(6)
+
+        # --- Sprite ---
+        sprite_path = find_sprite(entry)
+        sprite_label = QLabel()
+        sprite_label.setFixedSize(32, 32)
+        if sprite_path and os.path.exists(sprite_path):
+            pix = load_pixmap(sprite_path, QSize(32, 32))
+            sprite_label.setPixmap(pix)
+        h.addWidget(sprite_label)
+
+        # --- Name ---
+        name_label = QLabel(entry.get("display", "???"))
+        name_label.setStyleSheet("font-weight:500;")
+        h.addWidget(name_label, 1)
+
+        # --- Type icons ---
+        for t in (entry.get("types_display") or []):
+            tpath = os.path.join(ROOT_DIR, "assets", "types", f"{t}.png")
+            if os.path.exists(tpath):
+                tlabel = QLabel()
+                tpix = load_pixmap(tpath, QSize(32, 14))
+                tlabel.setPixmap(tpix)
+                h.addWidget(tlabel)
+
+        # --- Ability ---
+        abil = (entry.get("abilities") or ["—"])[0]
+        abil_label = QLabel(abil)
+        abil_label.setStyleSheet("color:gray;font-size:10px;")
+        h.addWidget(abil_label)
+
+        return w
+
+# Inside populate_list(), after base_item = QTreeWidgetItem([base_disp])
+self.tree_widget.setItemWidget(base_item, 0, self._create_entry_widget(base_entry))

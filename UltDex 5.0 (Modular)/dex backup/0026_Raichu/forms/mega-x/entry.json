@@ -1,0 +1,29 @@
+{
+  "FormName": "Mega Raichu X",
+  "Tags": [
+    "Mega"
+  ],
+  "Typing": [
+    "Electric",
+    "Fighting"
+  ],
+  "Abilities": [
+    "Iron Fist"
+  ],
+  "BaseStats": {
+    "HP": 60,
+    "Atk": 150,
+    "Def": 80,
+    "SpA": 100,
+    "SpD": 90,
+    "Spe": 120
+  },
+  "Canon": true,
+  "Notes": "Unofficial Mega form focused on close-combat power. Gains Fighting typing and uses Iron Fist.",
+  "Icon": "assets/000.png",
+  "Sprite": "dex/0026_Raichu/forms/2#mega-x/images/sprite/raichu-mega-x.png",
+  "DexID": "0026",
+  "Species": "Raichu",
+  "Region": "Unknown Regions",
+  "SortIndex": 2
+}
